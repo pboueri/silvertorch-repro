@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>SilverTorch · local reproduction</title>
+<style>
+  :root {
+    --bg: #0f1117; --panel: #171a23; --line: #262b38; --fg: #e6e9ef;
+    --muted: #8a93a6; --accent: #6ea8fe; --fresh: #f0a84e; --good: #5ad19a;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--fg);
+    font: 15px/1.5 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; }
+  header { padding: 18px 28px; border-bottom: 1px solid var(--line);
+    display: flex; align-items: baseline; gap: 14px; flex-wrap: wrap; }
+  header h1 { font-size: 18px; margin: 0; letter-spacing: .3px; }
+  header .sub { color: var(--muted); font-size: 13px; }
+  .wrap { display: grid; grid-template-columns: 300px 1fr; gap: 0; min-height: calc(100vh - 62px); }
+  aside { padding: 22px 24px; border-right: 1px solid var(--line); background: var(--panel); }
+  main { padding: 22px 28px; }
+  .pill { display: inline-block; padding: 2px 9px; border-radius: 999px;
+    background: #20283a; color: var(--accent); font-size: 12px; margin-right: 6px; }
+  .pill.fresh { color: var(--fresh); background: #2c2415; }
+  .pill.good { color: var(--good); background: #14271f; }
+  label { display: block; font-size: 12px; color: var(--muted); margin: 14px 0 5px; text-transform: uppercase; letter-spacing: .6px; }
+  input[type=text], input[type=number] { width: 100%; padding: 8px 10px; background: #0c0e14;
+    border: 1px solid var(--line); border-radius: 8px; color: var(--fg); }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; max-height: 220px; overflow: auto; padding: 2px; }
+  .chip { font-size: 12px; }
+  .chip input { display: none; }
+  .chip span { display: inline-block; padding: 4px 9px; border: 1px solid var(--line);
+    border-radius: 999px; cursor: pointer; color: var(--muted); }
+  .chip input:checked + span { border-color: var(--accent); color: var(--accent); background: #16213a; }
+  button { margin-top: 18px; width: 100%; padding: 10px; background: var(--accent);
+    color: #0b1020; border: none; border-radius: 8px; font-weight: 600; cursor: pointer; }
+  .row { display: flex; align-items: center; gap: 8px; margin-top: 8px; }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { text-align: left; padding: 9px 12px; border-bottom: 1px solid var(--line); }
+  th { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .5px; }
+  td.rank { color: var(--muted); width: 36px; }
+  td.score { color: var(--good); font-variant-numeric: tabular-nums; text-align: right; width: 90px; }
+  .feat { color: var(--muted); font-size: 12px; }
+  .err { background: #3a1d22; color: #ff9aa2; padding: 12px 16px; border-radius: 8px; margin-bottom: 16px; }
+  h2 { font-size: 14px; color: var(--muted); text-transform: uppercase; letter-spacing: .6px; margin: 26px 0 8px; }
+  .hist { color: var(--muted); font-size: 13px; }
+  .hist li { margin: 2px 0; }
+  code { background: #0c0e14; padding: 1px 5px; border-radius: 4px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>SilverTorch</h1>
+  <span class="sub">unified model-based retrieval · local reproduction</span>
+  <span style="margin-left:auto"></span>
+  {% if status.ready %}
+    <span class="pill">snapshot {{ status.version }}</span>
+    <span class="pill good">{{ status.n_active }} active</span>
+    <span class="pill fresh">{{ status.n_fresh }} fresh</span>
+    <span class="pill">{{ status.num_items }} items · {{ status.num_users }} users</span>
+    <span class="pill">device: {{ status.device }}</span>
+  {% else %}
+    <span class="pill fresh">no snapshot — start the indexer</span>
+  {% endif %}
+</header>
+
+<form method="get" action="/" class="wrap">
+  <aside>
+    <label>User id (0–{{ status.num_users - 1 if status.num_users else 0 }})</label>
+    <input type="text" name="user" value="{{ user }}" />
+
+    {% for feature, values in vocab.items() %}
+      <label>{{ feature }}</label>
+      <div class="chips">
+        {% for v in values %}
+          <label class="chip">
+            <input type="checkbox" name="{{ feature }}" value="{{ v }}"
+              {% if (feature == 'genre' and v in sel_genres) or (feature == 'decade' and v in sel_decades) %}checked{% endif %} />
+            <span>{{ v }}</span>
+          </label>
+        {% endfor %}
+      </div>
+    {% endfor %}
+
+    <label>Already-seen items</label>
+    <select name="exclude_seen" style="width:100%; padding:8px 10px; background:#0c0e14; border:1px solid var(--line); border-radius:8px; color:var(--fg)">
+      <option value="true" {% if exclude_seen %}selected{% endif %}>Exclude (hide watched)</option>
+      <option value="false" {% if not exclude_seen %}selected{% endif %}>Include</option>
+    </select>
+
+    <button type="submit">Recommend</button>
+    <p class="sub" style="margin-top:16px">
+      Value Model: <code>{{ status.value_model }}</code><br/>
+      Tasks: {{ status.tasks | join(", ") }}
+    </p>
+  </aside>
+
+  <main>
+    {% if error %}<div class="err">{{ error }}</div>{% endif %}
+
+    <h2>Top recommendations for user {{ user }}</h2>
+    {% if recs %}
+    <table>
+      <thead><tr><th>#</th><th>Title</th><th>Attributes</th><th>Source</th><th>Score</th></tr></thead>
+      <tbody>
+        {% for r in recs %}
+        <tr>
+          <td class="rank">{{ loop.index }}</td>
+          <td>{{ r.title }}</td>
+          <td class="feat">{{ r.features | join(" · ") }}</td>
+          <td>{% if r.source == 'fresh' %}<span class="pill fresh">fresh</span>{% else %}<span class="pill">main</span>{% endif %}</td>
+          <td class="score">{{ "%.3f"|format(r.score) }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    {% elif not error %}
+      <p class="sub">No results — try relaxing the filters.</p>
+    {% endif %}
+
+    {% if history %}
+    <h2>A sample of this user's history</h2>
+    <ul class="hist">
+      {% for h in history %}<li>{{ h.title }} <span class="feat">— {{ h.features | join(", ") }}</span></li>{% endfor %}
+    </ul>
+    {% endif %}
+  </main>
+</form>
+</body>
+</html>
