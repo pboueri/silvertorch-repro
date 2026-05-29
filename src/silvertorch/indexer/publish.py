@@ -1,22 +1,21 @@
-"""Indexer: the offline publish flow + streaming fresh-index updates.
+"""Indexer: the offline publish flow (the "model composer") + streaming updates.
 
 This is the *separate process* from serving. It owns two operations:
 
 * ``full_publish`` — the paper's publish flow: compute item embeddings, Int8-
-  quantize, KMeans++ the IVF index, build the Bloom index, compose a snapshot,
-  bump the version, and tell the API to hot-reload. Folds any streamed items
-  into the main index.
-* ``stream_pass`` — applies pending streaming arrivals into a *fresh index*
-  (same layout, independently updated) and publishes a new snapshot without a
-  full rebuild, so new items become servable quickly.
+  quantize, KMeans++ the IVF routing, build the Bloom signatures, **compose them
+  with the trained towers into a single ``SilverTorchModel``**, bump the version,
+  and tell the API to hot-reload. Folds any streamed items into the main index.
+* ``stream_pass`` — applies pending arrivals into the *fresh index* (same layout,
+  independently updated) and re-composes a snapshot without a full rebuild.
 
-To keep streaming cheap, the heavy main-index tensors are built once and kept in
-memory; a stream pass only rebuilds the small fresh index.
+The heavy main-index artifacts (item cache, Int8 codes, centroids, bloom
+signatures, history) are built once and cached in memory; a stream pass only
+rebuilds the small fresh routing and re-assembles the model around the cache.
 
 Item lifecycle: items start either in the **main** index (``active``) or in a
 **holdout** pool (known to the model but not yet "arrived"). ``stream-emit``
-moves holdout items into ``fresh``; the next ``full_publish`` absorbs ``fresh``
-into ``active``.
+moves holdout items into ``fresh``; the next ``full_publish`` absorbs ``fresh``.
 """
 
 from __future__ import annotations
@@ -30,18 +29,10 @@ import torch
 from ..config import Config
 from ..data import get_loader
 from ..data.base import Dataset
-from ..index.bloom import BloomIndex
-from ..index.ivf import IVFIndex
+from ..index.ivf import build_ivf_routing
 from ..index.quantize import QuantizedEmbeddings
-from ..index.snapshot import (
-    Snapshot,
-    new_version,
-    save_snapshot,
-    set_current_version,
-    snapshot_dir,
-)
-from ..model import OverArch, TwoTowerModel
-from ..train import train
+from ..index.snapshot import new_version, save_snapshot, set_current_version
+from ..model import OverArchLayer, RetrievalCore, SilverTorchModel, TwoTowerModel, linear_coeffs
 
 WEIGHTS_FILE = "model_weights.pt"
 STATE_FILE = "indexer_state.json"
@@ -52,14 +43,18 @@ class Indexer:
         self.cfg = cfg
         self.ds: Dataset | None = None
         self.model: TwoTowerModel | None = None
-        self.overarch: OverArch | None = None
-        # In-memory built main components (reused across stream passes).
+        self.overarch: OverArchLayer | None = None
+        # Cached main-index artifacts (reused across stream passes).
         self.item_cache: torch.Tensor | None = None
-        self.quant: QuantizedEmbeddings | None = None
-        self.main_ivf: IVFIndex | None = None
-        self.bloom: BloomIndex | None = None
+        self.codes: torch.Tensor | None = None
+        self.code_scale: float = 1.0
+        self.bloom_sig: torch.Tensor | None = None
+        self.main_centroids: torch.Tensor | None = None
+        self.main_items: torch.Tensor | None = None
+        self.main_offsets: torch.Tensor | None = None
         self.hist_items: torch.Tensor | None = None
         self.hist_offsets: torch.Tensor | None = None
+        self.value_weights: torch.Tensor | None = None
         # Item lifecycle sets (global ids).
         self.active: list[int] = []
         self.holdout: list[int] = []
@@ -96,7 +91,7 @@ class Indexer:
                 print(f"[indexer] loading cached weights {wp}")
                 self.model = TwoTowerModel(self.ds.num_users, self.ds.num_items, self.cfg.model)
                 self.model.load_state_dict(blob["model_state"])
-                self.overarch = OverArch(self.cfg.model)
+                self.overarch = OverArchLayer(self.cfg.model)
                 self.overarch.load_state_dict(blob["overarch_state"])
                 self.model.to(self.cfg.device).eval()
                 self.overarch.to(self.cfg.device).eval()
@@ -140,23 +135,39 @@ class Indexer:
 
     # ------------------------------------------------------------- build
     def _build_main(self) -> None:
+        """Compute and cache the heavy artifacts shared across stream passes."""
         assert self.model is not None and self.ds is not None
         dev = self.cfg.device
+        ic = self.cfg.index
         self.item_cache = self.model.all_item_embeddings().to(dev)
-        self.quant = QuantizedEmbeddings.quantize(self.item_cache)
+        quant = QuantizedEmbeddings.quantize(self.item_cache)
+        self.codes, self.code_scale = quant.codes, quant.scale
+
         active_t = torch.tensor(self.active, dtype=torch.long, device=dev)
-        self.main_ivf = IVFIndex.build(
-            self.item_cache, active_t, self.cfg.index.n_clusters,
-            self.cfg.index.kmeans_iters, self.cfg.index.int8, self.cfg.data.seed,
-            quant=self.quant,
+        c, items, offs = build_ivf_routing(
+            self.item_cache, active_t, ic.n_clusters, ic.kmeans_iters, self.cfg.data.seed
         )
-        self.bloom = BloomIndex.build(
-            self.ds.item_features, self.cfg.index.bloom_bits, self.cfg.index.bloom_hashes
-        )
+        self.main_centroids, self.main_items, self.main_offsets = c, items, offs
+
+        # Bloom signatures (built once via a throwaway layer).
+        from ..model.layers import BloomIndexLayer
+
+        bloom = BloomIndexLayer(self.ds.num_items, ic.bloom_bits, ic.bloom_hashes)
+        bloom.fill_from_features(self.ds.item_features)
+        self.bloom_sig = bloom.signatures
+
+        # Value Model weights (must be linear in tasks for the in-model core).
+        coeffs = linear_coeffs(self.cfg.model.value_model_formula, self.cfg.model.tasks)
+        if coeffs is None:
+            raise ValueError(
+                "value_model_formula must be a linear blend of tasks for the "
+                f"in-model Value Model; got {self.cfg.model.value_model_formula!r}"
+            )
+        self.value_weights = torch.tensor(coeffs, dtype=torch.float32)
+
         self._build_history()
 
     def _build_history(self) -> None:
-        """CSR of each user's positive item history (for exclude-seen + UI)."""
         assert self.ds is not None
         thr = min(self.cfg.model.task_thresholds[t] for t in self.cfg.model.tasks)
         mask = self.ds.inter_rating >= thr
@@ -170,48 +181,69 @@ class Indexer:
         self.hist_items = i_sorted
         self.hist_offsets = offsets
 
-    def _build_fresh(self) -> IVFIndex | None:
-        if not self.fresh:
-            return None
-        assert self.item_cache is not None and self.quant is not None
-        dev = self.cfg.device
-        fresh_t = torch.tensor(self.fresh, dtype=torch.long, device=dev)
-        n_clusters = max(1, min(8, len(self.fresh)))
-        return IVFIndex.build(
-            self.item_cache, fresh_t, n_clusters, self.cfg.index.kmeans_iters,
-            self.cfg.index.int8, self.cfg.data.seed + 1, quant=self.quant,
-        )
-
-    def _compose(self, version: str) -> Snapshot:
+    def _compose(self) -> SilverTorchModel:
+        """Assemble a SilverTorchModel from cached artifacts + current fresh set."""
         assert self.ds and self.model and self.overarch
-        assert self.item_cache is not None and self.main_ivf and self.bloom
+        assert self.item_cache is not None and self.main_centroids is not None
         dev = self.cfg.device
-        fresh_ivf = self._build_fresh()
-        return Snapshot(
-            version=version,
-            model_cfg=self.cfg.model,
+        cfg, ic = self.cfg.model, self.cfg.index
+
+        # Fresh routing (small; rebuilt each stream pass).
+        if self.fresh:
+            fresh_t = torch.tensor(self.fresh, dtype=torch.long, device=dev)
+            n_fresh_clusters = max(1, min(8, len(self.fresh)))
+            fc, fitems, foffs = build_ivf_routing(
+                self.item_cache, fresh_t, n_fresh_clusters, ic.kmeans_iters,
+                self.cfg.data.seed + 1,
+            )
+        else:
+            fc = fitems = foffs = None
+            n_fresh_clusters = 0
+
+        core = RetrievalCore(
+            num_users=self.ds.num_users,
+            num_items=self.ds.num_items,
+            cfg=cfg,
+            num_clusters=int(self.main_centroids.shape[0]),
+            num_active=int(self.main_items.shape[0]),
+            num_fresh_clusters=n_fresh_clusters,
+            num_fresh=len(self.fresh),
+            bloom_bits=ic.bloom_bits,
+            bloom_hashes=ic.bloom_hashes,
+        )
+        core.user_tower.load_state_dict(self.model.user_tower.state_dict())
+        core.overarch.load_state_dict(self.overarch.state_dict())
+        core.bloom.signatures.copy_(self.bloom_sig)
+        core.ann.centroids.copy_(self.main_centroids)
+        core.ann.cluster_items.copy_(self.main_items)
+        core.ann.cluster_offsets.copy_(self.main_offsets)
+        if fc is not None:
+            core.fresh.centroids.copy_(fc)
+            core.fresh.cluster_items.copy_(fitems)
+            core.fresh.cluster_offsets.copy_(foffs)
+        core.codes.copy_(self.codes)
+        core.code_scale.fill_(self.code_scale)
+        core.item_cache.copy_(self.item_cache)
+        core.value_model.weights.copy_(self.value_weights)
+
+        model = SilverTorchModel(
+            core=core,
+            model_cfg=cfg,
+            index_cfg=ic,
             num_users=self.ds.num_users,
             item_ids=self.ds.item_ids,
             item_titles=self.ds.item_titles,
             item_features=self.ds.item_features,
             feature_vocab=self.ds.feature_vocab,
-            model=self.model,
-            overarch=self.overarch,
-            item_cache=self.item_cache,
-            ivf=self.main_ivf,
-            bloom=self.bloom,
-            active_ids=torch.tensor(self.active, dtype=torch.long, device=dev),
-            hist_items=self.hist_items,
-            hist_offsets=self.hist_offsets,
-            fresh=fresh_ivf,
-            fresh_ids=(
-                torch.tensor(self.fresh, dtype=torch.long, device=dev) if self.fresh else None
-            ),
+            hist_nnz=int(self.hist_items.shape[0]),
         )
+        model.hist_items.copy_(self.hist_items)
+        model.hist_offsets.copy_(self.hist_offsets)
+        return model.to(dev).eval()
 
     def _publish(self, version: str) -> str:
-        snap = self._compose(version)
-        save_snapshot(snap, self.cfg.artifacts_dir)
+        model = self._compose()
+        save_snapshot(model, self.cfg.artifacts_dir, version)
         set_current_version(self.cfg.artifacts_dir, version)
         self._prune(keep=3)
         notify_api(self.cfg, version)
@@ -234,8 +266,7 @@ class Indexer:
     def full_publish(self) -> str:
         self.ensure_trained()
         self._load_state()
-        # Absorb streamed items into the main index.
-        if self.fresh:
+        if self.fresh:  # absorb streamed items into the main index
             self.active = sorted(set(self.active) | set(self.fresh))
             self.fresh = []
         self._build_main()
@@ -248,7 +279,7 @@ class Indexer:
         """Apply pending arrivals into the fresh index and publish."""
         self.ensure_trained()
         self._load_state()
-        if self.main_ivf is None:
+        if self.main_centroids is None:
             self._build_main()
         arrivals = self._drain_events()
         if not arrivals:
@@ -260,7 +291,6 @@ class Indexer:
         return self._publish(version)
 
     def _drain_events(self) -> list[int]:
-        """Read & remove arrival events; return holdout ids that have 'arrived'."""
         ep = self.cfg.events_path
         if not ep.exists():
             return []
@@ -289,3 +319,7 @@ def notify_api(cfg: Config, version: str) -> None:
 
 def publish_once(cfg: Config) -> str:
     return Indexer(cfg).full_publish()
+
+
+# Imported late to avoid a heavy import at module load when only serving.
+from ..train import train  # noqa: E402

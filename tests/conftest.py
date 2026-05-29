@@ -114,3 +114,12 @@ def built_indexer(cfg, synthetic):
     idx.ds = synthetic  # inject; skips download
     idx.full_publish()
     return idx
+
+
+@pytest.fixture
+def built_model(built_indexer, cfg):
+    """The published SilverTorchModel, loaded from the snapshot."""
+    from silvertorch.index.snapshot import current_version, load_snapshot
+
+    v = current_version(cfg.artifacts_dir)
+    return load_snapshot(cfg.artifacts_dir, v, device="cpu")

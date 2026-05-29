@@ -15,14 +15,16 @@ notes a CPU PyTorch runtime is a supported config for small scale.)
 
 | Paper component | Here |
 | --- | --- |
-| Two-tower model, multi-task | `model/two_tower.py` — shared user/item tables, **task-specific user dense layers**, shared item embeddings |
-| Fused **Int8 IVF ANN** | `index/ivf.py` + `index/quantize.py` — KMeans++ clusters, probe top-n, global top-k; symmetric Int8 codes |
-| **Bloom index** feature filtering | `index/bloom.py` — per-item M-bit signatures, `(VB & QB)==QB` match, AND/OR/NOT predicates |
-| **Probe-then-Filter** co-design (Algorithm 1) | `index/codesign.py` — filter only items in probed clusters; equivalence to filter-then-probe is tested |
-| **OverArch** learned-similarity re-ranker | `model/overarch.py` — MLP over `[u, v, u*v]`, one head per task, cached item embeddings |
-| **Value Model** multi-task aggregation | `model/value_model.py` — composite score from a parsed formula AST |
-| Publish flow + **model snapshot** | `indexer/publish.py`, `index/snapshot.py` — versioned, self-contained serving artifact |
-| **Streaming fresh index** | `indexer/` — new items served via a fresh index with the same layout, merged at serve time |
+| **Index as Model** | `model/silvertorch_model.py` — one `nn.Module` (`RetrievalCore`) whose `forward` *is* the retrieval pipeline; every index is a **registered buffer**, so the snapshot is just the model's `state_dict` and `.to(device)` moves the whole index |
+| Compile to graph | the `RetrievalCore` forward is **`torch.jit.script`-able** (tested), mirroring the paper's "compile … and scripting" |
+| Two-tower model, multi-task | `model/two_tower.py` — shared user table + **per-task user dense layers** (`ModuleList`, integer task ids), shared item embeddings |
+| Fused **Int8 IVF ANN** layer | `model/layers.py::ANNLayer` (+ `index/ivf.py` builder, `index/quantize.py`) — KMeans++ clusters, probe top-n, global top-k; symmetric Int8 codes |
+| **Bloom index** layer | `model/layers.py::BloomIndexLayer` — per-item M-bit signatures, `(VB & QB)==QB` match, AND-of-OR query groups |
+| **Probe-then-Filter** co-design (Algorithm 1) | inside `RetrievalCore.forward` — filter only items in probed clusters |
+| **OverArch** learned-similarity layer | `model/layers.py::OverArchLayer` — per-task MLP over `[u, v, u*v]`, cached item embeddings |
+| **Value Model** layer | `model/layers.py::ValueModelLayer` — linear multi-task aggregation (formula parsed to buffer weights) |
+| Publish flow ("model composer") + **snapshot** | `indexer/publish.py`, `index/snapshot.py` — assembles the `SilverTorchModel`; snapshot = `state_dict` + meta |
+| **Streaming fresh index** | a second `ANNLayer` submodule, rebuilt per stream pass and merged at serve time |
 | **In-place model updates** | `api/app.py` — atomic hot-swap on `/admin/reload` |
 
 ## Architecture — two services + a UI
@@ -41,10 +43,13 @@ notes a CPU PyTorch runtime is a supported config for small scale.)
   (weights cached), builds the Int8 IVF + Bloom indexes, writes a versioned
   snapshot, and notifies the API. On a schedule it does full rebuilds and applies
   streaming arrivals into the fresh index.
-* **Serving API** (`silvertorch serve`) — loads a snapshot and serves the unified
-  forward pass (User Tower → co-designed ANN+Bloom → merge main/fresh → OverArch
-  → Value Model). Renders a **server-side** UI and exposes a JSON API. Hot-reloads
-  snapshots in place when the indexer pings `/admin/reload`.
+* **Serving API** (`silvertorch serve`) — loads a snapshot (`SilverTorchModel`)
+  and serves the unified forward pass — `RetrievalCore.forward`: User Tower →
+  co-designed ANN+Bloom → merge main/fresh → OverArch → Value Model. The request
+  facade (`SilverTorchModel.recommend`) only does the Python bits a graph can't
+  hold (hashing a filter dict to Bloom query-bits, mapping ids→titles). Renders a
+  **server-side** UI and exposes a JSON API. Hot-reloads snapshots in place when
+  the indexer pings `/admin/reload`.
 
 `httpx` is used for the indexer→API notification, the dataset download, and the
 JSON client; the UI is rendered server-side by the API.
@@ -116,15 +121,26 @@ uv run pytest -q
 
 End-to-end tests use a synthetic clustered dataset (no download) and cover:
 train → publish → serve → recommend, recommendation relevance, Bloom filtering,
-Int8 quantization fidelity, IVF recall vs brute force, Probe-then-Filter
-equivalence (Algorithm 1), the streaming fresh index, fresh→main absorption, and
-API hot-reload in place.
+Int8 quantization fidelity, IVF recall vs brute force, the streaming fresh index,
+fresh→main absorption, and API hot-reload in place. Plus **Index-as-Model
+fidelity checks**: every index tensor appears in `state_dict`, `.to(device)`
+moves all index buffers, and `torch.jit.script(model.core)` compiles and matches
+eager output.
 
 ## Caveats vs. the paper
 
 This is an educational reproduction. It implements the **algorithms** in plain
 PyTorch, not the paper's fused CUDA kernels (`and.b64`, warp-tiled index-matmul),
-multi-GPU sharding, or production throughput engineering. Item embeddings here
-come from a learned id table, so "fresh" items are modeled as known-but-held-out
-items arriving via the stream (a feature-based item tower would let genuinely new
-items be embedded on the fly).
+multi-GPU sharding, or production throughput engineering.
+
+* **Index as Model is faithful**: ANN + Bloom + OverArch + Value Model are
+  `nn.Module` layers, indexes are registered buffers, serving is one `forward`,
+  and the core compiles via `torch.jit.script`. The *general* path (string→bits
+  hashing, id→title mapping, non-linear Value Model conditions) stays in an eager
+  facade outside the scripted boundary — the in-model Value Model is a linear
+  blend, so non-linear business formulas fall back to eager. (`torch.jit.script`
+  is deprecated upstream in favor of `torch.export`/`torch.compile`; it's used
+  here to mirror the paper's "scripting".)
+* Item embeddings come from a learned id table, so "fresh" items are modeled as
+  known-but-held-out items arriving via the stream (a feature-based item tower
+  would let genuinely new items be embedded on the fly).

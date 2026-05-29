@@ -18,31 +18,26 @@ from fastapi.templating import Jinja2Templates
 
 from ..config import Config, load_config
 from ..index.snapshot import current_version, load_snapshot
-from ..serving.predictor import Predictor
+from ..model import SilverTorchModel
 
 TEMPLATES = Jinja2Templates(directory=str(Path(__file__).parent / "templates"))
 
 
 class LiveModel:
-    """Holds the live predictor; supports atomic hot-swap to a new snapshot."""
+    """Holds the live SilverTorchModel; supports atomic hot-swap to a new snapshot."""
 
     def __init__(self, cfg: Config):
         self.cfg = cfg
         self._lock = threading.Lock()
-        self.predictor: Predictor | None = None
+        self.model: SilverTorchModel | None = None
         self.version: str | None = None
-        self.user_index: dict[str, int] = {}
 
     def load(self, version: str) -> None:
-        snap = load_snapshot(self.cfg.artifacts_dir, version, device=self.cfg.device)
-        predictor = Predictor(snap, self.cfg.index)
-        # Serving uses contiguous user indices; the UI accepts the same as ids.
-        user_index = {str(i): i for i in range(snap.num_users)}
+        model = load_snapshot(self.cfg.artifacts_dir, version, device=self.cfg.device)
         with self._lock:
-            self.predictor = predictor
+            self.model = model
             self.version = version
-            self.user_index = user_index
-        print(f"[api] loaded snapshot {version} ({snap.num_items} items)")
+        print(f"[api] loaded snapshot {version} ({model.num_items} items)")
 
     def reload_current(self) -> bool:
         v = current_version(self.cfg.artifacts_dir)
@@ -53,7 +48,7 @@ class LiveModel:
 
     @property
     def ready(self) -> bool:
-        return self.predictor is not None
+        return self.model is not None
 
 
 def create_app(cfg: Config | None = None) -> FastAPI:
@@ -74,16 +69,16 @@ def create_app(cfg: Config | None = None) -> FastAPI:
 
     # ---------------------------------------------------------------- helpers
     def _status() -> dict:
-        snap = live.predictor.snap if live.ready else None
+        m = live.model if live.ready else None
         return {
             "ready": live.ready,
             "version": live.version,
-            "num_users": snap.num_users if snap else 0,
-            "num_items": snap.num_items if snap else 0,
-            "n_active": int(snap.active_ids.numel()) if snap else 0,
-            "n_fresh": int(snap.fresh_ids.numel()) if (snap and snap.fresh_ids is not None) else 0,
-            "tasks": snap.model_cfg.tasks if snap else [],
-            "value_model": snap.model_cfg.value_model_formula if snap else "",
+            "num_users": m.num_users if m else 0,
+            "num_items": m.num_items if m else 0,
+            "n_active": m.n_active if m else 0,
+            "n_fresh": m.n_fresh if m else 0,
+            "tasks": m.tasks if m else [],
+            "value_model": m.value_model_formula if m else "",
             "device": cfg.device,
         }
 
@@ -91,24 +86,27 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         live.reload_current()
         if not live.ready:
             return None, [], [], "No model loaded yet — start the indexer."
-        snap = live.predictor.snap
-        uidx = live.user_index.get(str(user_id))
-        if uidx is None:
-            return snap, [], [], f"Unknown user '{user_id}' (try 0..{snap.num_users - 1})."
+        m = live.model
+        try:
+            uidx = int(user_id)
+        except ValueError:
+            uidx = -1
+        if not (0 <= uidx < m.num_users):
+            return m, [], [], f"Unknown user '{user_id}' (try 0..{m.num_users - 1})."
         filters: dict[str, list[str]] = {}
         if genres:
             filters["genre"] = genres
         if decades:
             filters["decade"] = decades
-        seen = set(snap.user_history(uidx))
-        recs = live.predictor.recommend(
+        seen = set(m.user_history(uidx))
+        recs = m.recommend(
             uidx, filters=filters or None, exclude_item_idx=seen if exclude_seen else None
         )
         history = [
-            {"title": snap.item_titles[i], "features": snap.item_features[i]}
+            {"title": m.item_titles[i], "features": m.item_features[i]}
             for i in list(seen)[:20]
         ]
-        return snap, recs, history, None
+        return m, recs, history, None
 
     # ---------------------------------------------------------------- JSON API
     @app.get("/api/status")

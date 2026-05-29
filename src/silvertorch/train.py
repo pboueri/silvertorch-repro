@@ -13,28 +13,27 @@ This is intentionally small so a full run finishes in minutes on a MacBook Air.
 
 from __future__ import annotations
 
-import numpy as np
 import torch
 import torch.nn.functional as F
 from tqdm import tqdm
 
 from .config import Config
 from .data.base import Dataset
-from .model import OverArch, TwoTowerModel
+from .model import OverArchLayer, TwoTowerModel
 
 
-def train(ds: Dataset, cfg: Config) -> tuple[TwoTowerModel, OverArch]:
+def train(ds: Dataset, cfg: Config) -> tuple[TwoTowerModel, OverArchLayer]:
     device = torch.device(cfg.device)
     torch.manual_seed(cfg.data.seed)
 
     model = TwoTowerModel(ds.num_users, ds.num_items, cfg.model).to(device)
-    overarch = OverArch(cfg.model).to(device)
+    overarch = OverArchLayer(cfg.model).to(device)
 
     params = list(model.parameters()) + list(overarch.parameters())
     opt = torch.optim.Adam(params, lr=cfg.train.lr, weight_decay=cfg.train.weight_decay)
 
-    # Train only on positive interactions (>= the most permissive task threshold).
-    min_thr = min(cfg.model.task_thresholds[t] for t in cfg.model.tasks)
+    tasks = cfg.model.tasks
+    min_thr = min(cfg.model.task_thresholds[t] for t in tasks)
     pos_mask = ds.inter_rating >= min_thr
     users = torch.from_numpy(ds.inter_user[pos_mask]).to(device)
     items = torch.from_numpy(ds.inter_item[pos_mask]).to(device)
@@ -60,11 +59,11 @@ def train(ds: Dataset, cfg: Config) -> tuple[TwoTowerModel, OverArch]:
                 continue
 
             loss = torch.zeros((), device=device)
-            for task in cfg.model.tasks:
+            for ti, task in enumerate(tasks):
                 tmask = r >= cfg.model.task_thresholds[task]
                 if tmask.sum() < 2:
                     continue
-                u = model.user_embeddings(u_idx, task)      # (b, D)
+                u = model.user_embeddings(u_idx, ti)        # (b, D)
                 v = model.item_embeddings(i_idx)            # (b, D)
 
                 # --- retrieval: in-batch sampled softmax over dot product ---
@@ -77,7 +76,7 @@ def train(ds: Dataset, cfg: Config) -> tuple[TwoTowerModel, OverArch]:
                 cand = torch.cat([torch.arange(b, device=device)[:, None], neg_idx], dim=1)
                 v_cand = v[cand]                            # (b, 1+neg, D)
                 u_exp = u[:, None, :].expand(-1, 1 + neg, -1)
-                oa = overarch.score(u_exp, v_cand, task)    # (b, 1+neg)
+                oa = overarch.score(u_exp, v_cand, ti)      # (b, 1+neg)
                 oa_target = torch.zeros(b, dtype=torch.long, device=device)
                 oa_loss = F.cross_entropy(oa[tmask], oa_target[tmask])
 
