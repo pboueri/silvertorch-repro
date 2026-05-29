@@ -5,7 +5,10 @@ __pycache__/
 *.egg-info/
 .pytest_cache/
 
-# Project data & artifacts
-data/
-artifacts/
+# Project data & artifacts (anchored to repo root so they never match the
+# src/silvertorch/data source package)
+/data/
+/artifacts/
 *.pt
+.DS_Store
+.claude/
