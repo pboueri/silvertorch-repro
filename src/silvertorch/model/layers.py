@@ -110,15 +110,30 @@ class ANNLayer(nn.Module):
         return torch.topk(sims, k).indices
 
     def gather(self, probe_ids: torch.Tensor) -> torch.Tensor:
-        parts: List[torch.Tensor] = []
-        for i in range(probe_ids.shape[0]):
-            c = int(probe_ids[i])
-            s = int(self.cluster_offsets[c])
-            e = int(self.cluster_offsets[c + 1])
-            parts.append(self.cluster_items[s:e])
-        if len(parts) == 0:
-            return torch.zeros(0, dtype=torch.int64, device=self.cluster_items.device)
-        return torch.cat(parts)
+        """Concatenate the item ids of the probed clusters — fully vectorized.
+
+        The earlier version looped in Python calling ``int(tensor)`` per cluster,
+        which forces a device→host sync each iteration (~3·n_probe stalls) and
+        dominates latency on GPU/MPS. This builds the gathered index with
+        ``repeat_interleave`` + ``arange`` so the whole op stays on-device (a
+        single sync to size the output).
+        """
+        device = self.cluster_items.device
+        if probe_ids.numel() == 0:
+            return torch.zeros(0, dtype=torch.int64, device=device)
+        starts = self.cluster_offsets.index_select(0, probe_ids)              # (P,)
+        lengths = self.cluster_offsets.index_select(0, probe_ids + 1) - starts  # (P,)
+        total = int(lengths.sum())
+        if total == 0:
+            return torch.zeros(0, dtype=torch.int64, device=device)
+        p = probe_ids.shape[0]
+        seg = torch.repeat_interleave(torch.arange(p, device=device), lengths)  # (total,)
+        seg_start = torch.zeros(p, dtype=torch.int64, device=device)
+        if p > 1:
+            seg_start[1:] = torch.cumsum(lengths, 0)[:-1]
+        local = torch.arange(total, device=device) - seg_start.index_select(0, seg)
+        gidx = starts.index_select(0, seg) + local
+        return self.cluster_items.index_select(0, gidx)
 
 
 # --------------------------------------------------------------------------- #

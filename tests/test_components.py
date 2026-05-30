@@ -102,6 +102,33 @@ def test_to_device_moves_index_buffers(built_model):
         assert built_model.core.ann.centroids.device.type == "mps"
 
 
+def test_vectorized_gather_matches_reference(built_model):
+    """The device-resident gather equals a naive per-cluster loop."""
+    ann = built_model.core.ann
+    q = torch.randn(ann.dim)
+    probe_ids = ann.probe(q, n_probe=5)
+    ref = torch.cat([
+        ann.cluster_items[int(ann.cluster_offsets[c]):int(ann.cluster_offsets[c + 1])]
+        for c in probe_ids.tolist()
+    ])
+    assert torch.equal(ann.gather(probe_ids), ref)
+
+
+def test_fused_score_kernel_matches_pytorch(built_model):
+    """The native fused Int8 score equals PyTorch gather+matmul (when buildable)."""
+    from silvertorch import kernels
+
+    if not kernels.available():
+        import pytest
+        pytest.skip("no C++/CUDA toolchain (ninja/compiler) available")
+    core = built_model.core
+    cand = torch.randint(0, core.codes.shape[0], (256,), dtype=torch.int64)
+    q = torch.randn(core.ann.dim)
+    ref = (core.codes.index_select(0, cand).float() @ q) * float(core.code_scale)
+    got = kernels.fused_score(core.codes, cand, q, float(core.code_scale))
+    assert torch.allclose(ref, got, atol=1e-2)
+
+
 def test_retrieval_core_is_scriptable(built_model):
     """'compiles the eager-mode SilverTorch model into a graph' — the retrieval
     core forward is torch.jit.script-able and matches eager output."""

@@ -23,7 +23,10 @@ dependencies = [
 silvertorch = "silvertorch.cli:main"
 
 [dependency-groups]
-dev = ["pytest>=8"]
+dev = [
+    "ninja>=1.13.0",
+    "pytest>=8",
+]
 
 [build-system]
 requires = ["hatchling"]
